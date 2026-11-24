@@ -541,6 +541,71 @@ func TestHandleConnRoutesFallbackBySNI(t *testing.T) {
 	}
 }
 
+// TestHandleConnWaitsForALateFirstRecord pins the probe window: a client whose
+// first request record arrives late — one TCP retransmit on a lossy path is
+// enough — must still be served. Expiring the probe deadline closes the
+// connection with no response at all, which a client cannot tell apart from a
+// broken server, and leaves nothing in the upstream's log because the request
+// never got there.
+func TestHandleConnWaitsForALateFirstRecord(t *testing.T) {
+	var upstreamHost string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != upstreamHost {
+			t.Errorf("upstream Host = %q, want %q", r.Host, upstreamHost)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("late-record"))
+	}))
+	defer upstream.Close()
+
+	upstreamURL, _ := url.Parse(upstream.URL)
+	upstreamHost = upstreamURL.Host
+	router := newSiteRouter([]config.SiteRoute{
+		{Domains: []string{"late.example.com"}, Upstream: upstream.URL},
+	})
+
+	certServer := httptest.NewTLSServer(http.NotFoundHandler())
+	cert := certServer.TLS.Certificates[0]
+	certServer.Close()
+
+	serverRaw, clientRaw := net.Pipe()
+	serverTLS := tls.Server(serverRaw, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+	})
+	clientTLS := tls.Client(clientRaw, &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "late.example.com",
+		NextProtos:         []string{"http/1.1"},
+	})
+	defer clientTLS.Close()
+
+	go handleConn(serverTLS, "127.0.0.1:1", router, []proxyProtocolHandler{newSowerProtocolHandler(transportSower.New("secret"))})
+
+	if err := clientTLS.Handshake(); err != nil {
+		t.Fatalf("tls handshake: %v", err)
+	}
+
+	// Longer than the pre-fix one-second probe window, well inside the current
+	// one: the point is that a stall must not be read as a protocol mismatch.
+	time.Sleep(1500 * time.Millisecond)
+
+	padding := strings.Repeat("x", 512)
+	if _, err := clientTLS.Write([]byte("GET /late HTTP/1.1\r\nHost: late.example.com\r\nX-Pad: " + padding + "\r\n\r\n")); err != nil {
+		t.Fatalf("write request after the stall: %v", err)
+	}
+
+	_ = clientTLS.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 4096)
+	n, err := clientTLS.Read(buf)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp := string(buf[:n]); !strings.Contains(resp, "late-record") {
+		t.Fatalf("response does not contain routed upstream body: %q", resp)
+	}
+}
+
 // TestHandleConnPreservesHostForOptedInRoute pins the whole chain: the route
 // mapping for both authority values, then the wire, where an opted-in route
 // must reach its upstream with the client's authority. An upstream that

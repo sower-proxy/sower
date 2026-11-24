@@ -101,7 +101,7 @@ For non-transport fallback traffic, it can route by TLS SNI to per-domain upstre
 6. Redirect normal HTTP traffic to HTTPS.
 7. If `fakeSite` is a local directory, serve it only for loopback fallback traffic through `127.0.0.1:80`.
 8. Start `:443` TLS listener with HTTP/1.1 ALPN only.
-9. Complete the TLS handshake explicitly (60s budget; first contact can drive synchronous ACME issuance) before applying the short probe read deadline.
+9. Complete the TLS handshake explicitly (60s budget; first contact can drive synchronous ACME issuance) before applying the probe read deadline. That deadline has the same 5s budget as the header read below: the client's first record follows the handshake only after a round trip, and a retransmit on a lossy path pushes it past a second, so a narrower window silently closed connections the client had every right to expect an answer on.
 10. Probe the connection's first bytes to identify the `sower` transport.
 11. If matched, authenticate (the frame checksum covers command, port, and target via HMAC-SHA256; empty or control-character targets are rejected) and relay traffic to the decoded target — any host the process can dial, since there is no target allowlist (see [docs/security.md](docs/security.md)). The header read is bounded by its own deadline so a connection that sends only the probe byte cannot hold a goroutine and fd forever.
 12. If authentication fails or no transport matches, read the TLS SNI from the terminated TLS connection.
