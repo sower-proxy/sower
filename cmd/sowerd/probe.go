@@ -10,7 +10,15 @@ import (
 )
 
 const (
-	protocolProbeTimeout  = time.Second
+	// protocolProbeTimeout bounds reading the client's first bytes once the
+	// connection is accepted (after the explicit TLS handshake, when there is
+	// one). It has to survive a TCP retransmit or two: on a lossy path the
+	// first request record routinely lands a second late, and expiring the
+	// read deadline then closes the connection with no response at all — the
+	// client sees a reset before any status, and the upstream never logs a
+	// request. Scanners that got this far already paid for a real handshake,
+	// so the wider window costs little; it matches the header read below.
+	protocolProbeTimeout  = 5 * time.Second
 	protocolProbeMaxBytes = 512
 	// protocolHeaderTimeout bounds reading the transport header after a
 	// probe match; the probe window itself is too short for a slow client.
