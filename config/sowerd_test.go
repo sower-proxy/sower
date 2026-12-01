@@ -65,6 +65,9 @@ password = "s3cret"
 [site_routes.routes]
 "/ws" = "http://127.0.0.1:9002"
 
+[site_routes.timeouts]
+"/mcp" = "11m"
+
 [[site_routes]]
 domains = ["open.example.com"]
 upstream = "http://127.0.0.1:9001"
@@ -88,6 +91,9 @@ upstream = "http://127.0.0.1:9001"
 	}
 	if cfg.SiteRoutes[0].Routes["/ws"] != "http://127.0.0.1:9002" {
 		t.Fatalf("path routes = %#v, want the /ws override alongside auth", cfg.SiteRoutes[0].Routes)
+	}
+	if cfg.SiteRoutes[0].Timeouts["/mcp"] != 11*time.Minute {
+		t.Fatalf("timeouts = %#v, want /mcp = 11m", cfg.SiteRoutes[0].Timeouts)
 	}
 	if got := cfg.SiteRoutes[1].Auth; got.Username != "" || got.Password != "" {
 		t.Fatalf("ungated route basic auth = %#v, want empty", got)
@@ -160,6 +166,57 @@ func TestSowerdConfigSiteRouteAuthorityRejectsUnknownValue(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "authority") {
 		t.Fatalf("Validate error = %v, want it to name the authority field", err)
+	}
+}
+
+func TestSowerdConfigSiteRouteResponseHeaderTimeoutsValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		timeouts map[string]time.Duration
+		wantSub  string
+	}{
+		{
+			name:     "zero duration disables timeout",
+			timeouts: map[string]time.Duration{"/mcp": 0},
+			wantSub:  "positive",
+		},
+		{
+			name:     "negative duration",
+			timeouts: map[string]time.Duration{"/mcp": -5 * time.Second},
+			wantSub:  "positive",
+		},
+		{
+			name:     "missing leading slash",
+			timeouts: map[string]time.Duration{"mcp": time.Minute},
+			wantSub:  "must start with /",
+		},
+		{
+			name:     "query string in path",
+			timeouts: map[string]time.Duration{"/mcp?x=1": time.Minute},
+			wantSub:  "query or fragment",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := SowerdConfig{
+				Password: "secret",
+				FakeSite: "127.0.0.1:18080",
+				SiteRoutes: []SiteRoute{{
+					Domains:  []string{"a.example.com"},
+					Upstream: "http://127.0.0.1:9000",
+					Timeouts: tt.timeouts,
+				}},
+			}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("Validate accepted %#v, want an error", tt.timeouts)
+			}
+			if !strings.Contains(err.Error(), tt.wantSub) {
+				t.Fatalf("Validate error = %v, want substring %q", err, tt.wantSub)
+			}
+		})
 	}
 }
 

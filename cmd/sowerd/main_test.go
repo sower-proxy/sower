@@ -700,8 +700,12 @@ func TestSiteRouterResolvePathRoutes(t *testing.T) {
 		{"/", "127.0.0.1:8084"},
 	}
 	for _, tt := range tests {
-		if got := entry.resolve(tt.path); got.Host != tt.wantHost {
-			t.Errorf("resolve(%q) = %q, want %q", tt.path, got.Host, tt.wantHost)
+		got, gotTimeout := entry.resolve(tt.path)
+		if got.Host != tt.wantHost {
+			t.Errorf("resolve(%q) host = %q, want %q", tt.path, got.Host, tt.wantHost)
+		}
+		if gotTimeout != defaultResponseHeaderTimeout {
+			t.Errorf("resolve(%q) timeout = %s, want %s", tt.path, gotTimeout, defaultResponseHeaderTimeout)
 		}
 	}
 
@@ -709,12 +713,113 @@ func TestSiteRouterResolvePathRoutes(t *testing.T) {
 	if plain == nil {
 		t.Fatal("lookup returned nil for plain domain")
 	}
-	if got := plain.resolve("/anything"); got.Host != "127.0.0.1:8080" {
-		t.Errorf("plain resolve = %q, want default upstream 127.0.0.1:8080", got.Host)
+	if got, gotTimeout := plain.resolve("/anything"); got.Host != "127.0.0.1:8080" || gotTimeout != defaultResponseHeaderTimeout {
+		t.Errorf("plain resolve = (%q, %s), want (127.0.0.1:8080, %s)", got.Host, gotTimeout, defaultResponseHeaderTimeout)
 	}
 
 	if entry := router.lookup("unknown.example.com"); entry != nil {
 		t.Error("lookup returned entry for unrouted domain")
+	}
+}
+
+func TestSiteRouterResponseHeaderTimeouts(t *testing.T) {
+	router := newSiteRouter([]config.SiteRoute{{
+		Domains:  []string{"winggate.example.com"},
+		Upstream: "http://127.0.0.1:9080",
+		Routes: map[string]string{
+			"/mcp":         "http://127.0.0.1:9081",
+			"/browser/wss": "http://127.0.0.1:9081",
+		},
+		Timeouts: map[string]time.Duration{
+			"/mcp":     11 * time.Minute,
+			"/mcp/sub": 2 * time.Minute,
+		},
+	}})
+
+	entry := router.lookup("winggate.example.com")
+	if entry == nil {
+		t.Fatal("lookup returned nil")
+	}
+	for _, tt := range []struct {
+		path        string
+		wantHost    string
+		wantTimeout time.Duration
+	}{
+		{"/mcp", "127.0.0.1:9081", 11 * time.Minute},
+		{"/mcp/", "127.0.0.1:9081", 11 * time.Minute},
+		{"/mcp/sub/call", "127.0.0.1:9081", 2 * time.Minute},
+		{"/mcpish", "127.0.0.1:9080", defaultResponseHeaderTimeout},
+		{"/browser/wss", "127.0.0.1:9081", defaultResponseHeaderTimeout},
+		{"/api/v1/health", "127.0.0.1:9080", defaultResponseHeaderTimeout},
+	} {
+		gotHost, gotTimeout := entry.resolve(tt.path)
+		if gotHost.Host != tt.wantHost || gotTimeout != tt.wantTimeout {
+			t.Errorf("resolve(%q) = (%q, %s), want (%q, %s)", tt.path, gotHost.Host, gotTimeout, tt.wantHost, tt.wantTimeout)
+		}
+	}
+}
+
+func TestReverseProxyConnIsolatesResponseHeaderTimeoutPerPath(t *testing.T) {
+	sharedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok:" + r.URL.Path))
+	}))
+	defer sharedUpstream.Close()
+
+	upstreamURL, _ := url.Parse(sharedUpstream.URL)
+	entry := &siteEntry{
+		upstream: upstreamURL,
+		timeouts: []pathTimeout{
+			{path: "/mcp", responseHeaderTimeout: 500 * time.Millisecond},
+			{path: "/fast", responseHeaderTimeout: 30 * time.Millisecond},
+		},
+	}
+
+	// Drive both paths over the SAME reverseProxyConn and SAME upstream URL to
+	// verify proxies/transports are not shared across distinct timeouts.
+	serverConn, clientConn := net.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- reverseProxyConn(serverConn, entry, &atomic.Bool{})
+	}()
+
+	reader := bufio.NewReader(clientConn)
+	sendAndRead := func(path string) *http.Response {
+		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := clientConn.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: winggate.example.com\r\n\r\n")); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		resp, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatalf("read response %s: %v", path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	// First: /mcp gets its 500ms budget and succeeds after the 120ms upstream delay.
+	if resp := sendAndRead("/mcp"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /mcp status = %d, want 200", resp.StatusCode)
+	}
+	// Second: /fast shares the exact same upstream URL yet keeps its 30ms budget -> 502.
+	if resp := sendAndRead("/fast"); resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("GET /fast status = %d, want 502", resp.StatusCode)
+	}
+	// Third: /mcp again still keeps 500ms -> 200.
+	if resp := sendAndRead("/mcp"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("second GET /mcp status = %d, want 200", resp.StatusCode)
+	}
+
+	_ = clientConn.Close()
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("reverseProxyConn error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reverseProxyConn timed out")
 	}
 }
 

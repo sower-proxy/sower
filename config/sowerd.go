@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 const ExampleSowerdConfigTOML = `# Sowerd configuration example (TOML format)
@@ -49,6 +50,11 @@ fake_site = "/var/www"            # Fallback fake site directory or address (def
 # [site_routes.routes]
 # "/ws" = "http://127.0.0.1:8082"
 #
+# Per-path upstream response header timeout overrides (default 30s), for an
+# endpoint whose upstream must buffer a long call before writing HTTP headers:
+# [site_routes.timeouts]
+# "/mcp" = "11m"
+#
 # [[site_routes]]
 # domains = ["c.example.com"]
 # upstream = "https://backend.example.com"
@@ -80,6 +86,10 @@ type SiteRoute struct {
 	// in docs/security.md.
 	Authority string            `usage:"authority presented to the upstream: upstream (default) or client"`
 	Routes    map[string]string `usage:"path-prefix to upstream URL overrides (e.g. /ws = http://127.0.0.1:8082)"`
+	// Timeouts overrides the upstream ResponseHeaderTimeout (default 30s) per
+	// path prefix. Kept a single-word field name because aconfig maps keys
+	// inside slice elements via strings.Title(key).
+	Timeouts map[string]time.Duration `usage:"path-prefix to upstream response header timeout overrides (e.g. /mcp = \"11m\")"`
 	// Auth is an optional edge-side gate for visitors of this route. The
 	// route domains are public (Certificate Transparency), so an upstream that
 	// cannot authenticate its own visitors is exposed; the edge is the only
@@ -226,17 +236,23 @@ func validateSiteRoutes(routes []SiteRoute) error {
 		}
 
 		for path, upstream := range r.Routes {
-			if !strings.HasPrefix(path, "/") {
-				return fmt.Errorf("site_routes[%d].routes: path %q must start with /", i, path)
-			}
-			if path != strings.TrimSpace(path) {
-				return fmt.Errorf("site_routes[%d].routes: path %q must not contain surrounding whitespace", i, path)
-			}
-			if strings.ContainsAny(path, "?#") {
-				return fmt.Errorf("site_routes[%d].routes: path %q must not contain query or fragment", i, path)
+			if err := validateSiteRoutePath(path); err != nil {
+				return fmt.Errorf("site_routes[%d].routes: %w", i, err)
 			}
 			if err := validateUpstreamURL(upstream); err != nil {
 				return fmt.Errorf("site_routes[%d].routes[%q]: %w", i, path, err)
+			}
+		}
+
+		for path, timeout := range r.Timeouts {
+			if err := validateSiteRoutePath(path); err != nil {
+				return fmt.Errorf("site_routes[%d].timeouts: %w", i, err)
+			}
+			// http.Transport treats ResponseHeaderTimeout == 0 as no timeout;
+			// reject non-positive values so an override can never silently drop
+			// the bound.
+			if timeout <= 0 {
+				return fmt.Errorf("site_routes[%d].timeouts[%q]: timeout must be positive, got %s", i, path, timeout)
 			}
 		}
 
@@ -256,6 +272,19 @@ func validateSiteRoutes(routes []SiteRoute) error {
 			}
 			seen[d] = r.Upstream
 		}
+	}
+	return nil
+}
+
+func validateSiteRoutePath(path string) error {
+	if !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("path %q must start with /", path)
+	}
+	if path != strings.TrimSpace(path) {
+		return fmt.Errorf("path %q must not contain surrounding whitespace", path)
+	}
+	if strings.ContainsAny(path, "?#") {
+		return fmt.Errorf("path %q must not contain query or fragment", path)
 	}
 	return nil
 }

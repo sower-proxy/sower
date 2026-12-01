@@ -39,7 +39,8 @@ const (
 	reverseProxyReadHeaderTimeout = 10 * time.Second
 	reverseProxyIdleTimeout       = 30 * time.Second
 	upstreamDialTimeout           = 10 * time.Second
-	upstreamResponseTimeout       = 30 * time.Second
+	upstreamKeepAlive             = 30 * time.Second
+	defaultResponseHeaderTimeout  = 30 * time.Second
 	systemCacheDir                = "/var/cache/sower"
 
 	// Timeouts for the plain-HTTP listener, which only redirects to HTTPS and
@@ -642,24 +643,46 @@ type pathRoute struct {
 	upstream *url.URL
 }
 
+// pathTimeout overrides defaultResponseHeaderTimeout for a URL path prefix.
+// Paths are normalized without a trailing slash and matched longest-prefix first.
+type pathTimeout struct {
+	path                  string
+	responseHeaderTimeout time.Duration
+}
+
 // siteEntry is the routing target for one site route: a default upstream plus
-// optional path-prefix overrides and an optional visitor gate.
+// optional path-prefix overrides, response header timeout overrides, and an
+// optional visitor gate.
 type siteEntry struct {
 	upstream     *url.URL
 	paths        []pathRoute
+	timeouts     []pathTimeout
 	basicAuth    *siteBasicAuth // nil when the route is not gated
 	preserveHost bool           // forward the client's Host: site routes opt in, fake-site fallback always does
 }
 
-// resolve returns the upstream URL for the given request path. A configured
-// root path "/" matches every request, acting as a catch-all override.
-func (e *siteEntry) resolve(path string) *url.URL {
+func matchRoutePath(path, prefix string) bool {
+	return prefix == "/" || path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+// resolve returns the upstream URL and ResponseHeaderTimeout for the given
+// request path. A configured root path "/" matches every request.
+func (e *siteEntry) resolve(path string) (*url.URL, time.Duration) {
+	upstream := e.upstream
 	for _, pr := range e.paths {
-		if pr.path == "/" || path == pr.path || strings.HasPrefix(path, pr.path+"/") {
-			return pr.upstream
+		if matchRoutePath(path, pr.path) {
+			upstream = pr.upstream
+			break
 		}
 	}
-	return e.upstream
+	timeout := defaultResponseHeaderTimeout
+	for _, pt := range e.timeouts {
+		if matchRoutePath(path, pt.path) {
+			timeout = pt.responseHeaderTimeout
+			break
+		}
+	}
+	return upstream, timeout
 }
 
 // siteRouter maps TLS SNI to the site entry for fallback traffic.
@@ -684,6 +707,15 @@ func newSiteRouter(routes []config.SiteRoute) siteRouter {
 		}
 		sort.Slice(entry.paths, func(i, j int) bool {
 			return len(entry.paths[i].path) > len(entry.paths[j].path)
+		})
+		for path, timeout := range r.Timeouts {
+			entry.timeouts = append(entry.timeouts, pathTimeout{
+				path:                  normalizeRoutePath(path),
+				responseHeaderTimeout: timeout,
+			})
+		}
+		sort.Slice(entry.timeouts, func(i, j int) bool {
+			return len(entry.timeouts[i].path) > len(entry.timeouts[j].path)
 		})
 		for _, d := range r.Domains {
 			m[strings.ToLower(d)] = entry
@@ -766,11 +798,20 @@ func proxyErrorHandler(upstream *url.URL) func(http.ResponseWriter, *http.Reques
 // Reverse proxies and their transports are created lazily per upstream and
 // closed together when the connection ends.
 func reverseProxyConn(conn net.Conn, entry *siteEntry, hijacked *atomic.Bool) error {
-	proxies := make(map[string]*httputil.ReverseProxy, 1+len(entry.paths))
-	transports := make([]*http.Transport, 0, 1+len(entry.paths))
+	// Key by both upstream and ResponseHeaderTimeout so a long-wait path
+	// override (e.g. /mcp) never relaxes siblings sharing the same upstream.
+	type proxyKey struct {
+		upstream              string
+		responseHeaderTimeout time.Duration
+	}
+	proxies := make(map[proxyKey]*httputil.ReverseProxy, 1+len(entry.paths)+len(entry.timeouts))
+	transports := make([]*http.Transport, 0, 1+len(entry.paths)+len(entry.timeouts))
 
-	proxyFor := func(upstream *url.URL) *httputil.ReverseProxy {
-		key := upstream.String()
+	proxyFor := func(upstream *url.URL, responseHeaderTimeout time.Duration) *httputil.ReverseProxy {
+		if responseHeaderTimeout <= 0 {
+			responseHeaderTimeout = defaultResponseHeaderTimeout
+		}
+		key := proxyKey{upstream: upstream.String(), responseHeaderTimeout: responseHeaderTimeout}
 		if proxy, ok := proxies[key]; ok {
 			return proxy
 		}
@@ -799,10 +840,10 @@ func reverseProxyConn(conn net.Conn, entry *siteEntry, hijacked *atomic.Bool) er
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
 				Timeout:   upstreamDialTimeout,
-				KeepAlive: upstreamResponseTimeout,
+				KeepAlive: upstreamKeepAlive,
 			}).DialContext,
 			TLSHandshakeTimeout:   upstreamDialTimeout,
-			ResponseHeaderTimeout: upstreamResponseTimeout,
+			ResponseHeaderTimeout: responseHeaderTimeout,
 			IdleConnTimeout:       reverseProxyIdleTimeout,
 			ExpectContinueTimeout: time.Second,
 		}
@@ -825,7 +866,8 @@ func reverseProxyConn(conn net.Conn, entry *siteEntry, hijacked *atomic.Bool) er
 		if entry.basicAuth != nil && !entry.basicAuth.guard(w, req) {
 			return
 		}
-		proxyFor(entry.resolve(req.URL.Path)).ServeHTTP(w, req)
+		upstream, timeout := entry.resolve(req.URL.Path)
+		proxyFor(upstream, timeout).ServeHTTP(w, req)
 	})
 
 	ln := newSingleConnListener(conn)

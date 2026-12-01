@@ -36,6 +36,11 @@ fake_site = "/var/www"            # Fallback fake site directory or address (def
 # [site_routes.routes]
 # "/ws" = "http://127.0.0.1:8082"
 #
+# Per-path upstream response header timeout overrides (default 30s), for an
+# endpoint whose upstream must buffer a long call before writing HTTP headers:
+# [site_routes.timeouts]
+# "/mcp" = "11m"
+#
 # [[site_routes]]
 # domains = ["c.example.com"]
 # upstream = "https://backend.example.com"
