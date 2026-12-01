@@ -772,21 +772,95 @@ func setEdgeProxyHeaders(req *http.Request, forwardedHost, remoteAddr string) {
 	}
 }
 
+// proxyErrorWindow bounds how often one upstream's failure class may be
+// logged. A failing upstream fails every request it receives: a hub that was
+// down produced 59 identical `connection refused` warnings in five clusters
+// over two hours (measured on prod), which is one line per request and no more
+// information than the first one carried.
+const proxyErrorWindow = 60 * time.Second
+
+// proxyErrorSink collapses a burst of identical proxy failures into one line
+// per window, keyed by upstream and failure class, and reports how many
+// failures the line stands for.
+type proxyErrorSink struct {
+	mu      sync.Mutex
+	entries map[string]*proxyErrorBurst
+}
+
+type proxyErrorBurst struct {
+	since      time.Time
+	suppressed uint64
+}
+
+func newProxyErrorSink() *proxyErrorSink {
+	return &proxyErrorSink{entries: make(map[string]*proxyErrorBurst, 4)}
+}
+
+// record reports whether this failure is worth logging and how many failures of
+// the same key the previous window absorbed.
+func (s *proxyErrorSink) record(key string, now time.Time) (suppressed uint64, log bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	burst, ok := s.entries[key]
+	if ok && now.Sub(burst.since) < proxyErrorWindow {
+		burst.suppressed++
+		return 0, false
+	}
+	if ok {
+		suppressed = burst.suppressed
+	}
+	s.entries[key] = &proxyErrorBurst{since: now}
+	return suppressed, true
+}
+
+// proxyErrors is shared by every connection: a burst spans requests, so it has
+// to outlive the reverse proxy that reported it.
+var proxyErrors = newProxyErrorSink()
+
+// proxyErrorClass names the failure so the sink aggregates like with like and
+// the log line says what happened without re-reading the error text.
+func proxyErrorClass(err error) string {
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case strings.Contains(err.Error(), "unsupported CONNECT request"):
+		return "unsupported_connect"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	return "error"
+}
+
 // proxyErrorHandler replaces the default ReverseProxy error handler, which
 // only logs a bare "http: proxy error: <err>". With site routes and path
 // overrides the routing context is what identifies which upstream failed
 // (the SNI-matched route host, the request path and the upstream URL).
 func proxyErrorHandler(upstream *url.URL) func(http.ResponseWriter, *http.Request, error) {
 	return func(w http.ResponseWriter, req *http.Request, err error) {
-		slog.Warn("proxy upstream error",
+		class := proxyErrorClass(err)
+		// Redacted: the upstream URL can carry Basic credentials in its
+		// userinfo, which must not reach the log.
+		redacted := upstream.Redacted()
+		suppressed, log := proxyErrors.record(redacted+"|"+class, time.Now())
+		fields := []any{
 			"error", err,
-			// Redacted: the upstream URL can carry Basic credentials in its
-			// userinfo, which must not reach the log.
-			"upstream", upstream.Redacted(),
+			"class", class,
+			"upstream", redacted,
 			"method", req.Method,
 			"host", req.Host,
 			"path", req.URL.Path,
-			"remote", req.RemoteAddr)
+			"remote", req.RemoteAddr,
+		}
+		if log {
+			if suppressed > 0 {
+				fields = append(fields, "suppressed_since_previous_window", suppressed)
+			}
+			slog.Warn("proxy upstream error", fields...)
+		} else {
+			slog.Debug("proxy upstream error suppressed", fields...)
+		}
 
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte("bad gateway\n"))

@@ -16,6 +16,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -291,6 +293,7 @@ func TestReverseProxyConnHTTP(t *testing.T) {
 }
 
 func TestProxyErrorHandler(t *testing.T) {
+	proxyErrors = newProxyErrorSink()
 	var logged strings.Builder
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
@@ -1210,6 +1213,7 @@ func TestReverseProxyConnUpstreamUserinfoSendsBasicAuth(t *testing.T) {
 }
 
 func TestProxyErrorHandlerRedactsUpstreamCredentials(t *testing.T) {
+	proxyErrors = newProxyErrorSink()
 	var logged strings.Builder
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
@@ -1964,3 +1968,65 @@ func TestWriteStallConnFailsAStalledWrite(t *testing.T) {
 		t.Fatal("write to a peer that never reads blocked past the stall deadline")
 	}
 }
+
+func TestProxyErrorSinkCollapsesBurstsIntoOneLine(t *testing.T) {
+	sink := newProxyErrorSink()
+	start := time.Unix(1_700_000_000, 0)
+	key := "http://127.0.0.1:9080|connection_refused"
+
+	// First failure in the window logs immediately.
+	if suppressed, log := sink.record(key, start); !log || suppressed != 0 {
+		t.Fatalf("first failure = (suppressed=%d, log=%v), want (0, true)", suppressed, log)
+	}
+	// The rest of the burst is counted, not logged.
+	for i := 1; i <= 11; i++ {
+		if suppressed, log := sink.record(key, start.Add(time.Duration(i)*time.Second)); log {
+			t.Fatalf("failure %d was logged inside the window", i)
+		} else if suppressed != 0 {
+			t.Fatalf("failure %d reported suppressed=%d inside the window", i, suppressed)
+		}
+	}
+	// The next window's first line stands for the previous burst.
+	if suppressed, log := sink.record(key, start.Add(proxyErrorWindow)); !log || suppressed != 11 {
+		t.Fatalf("next window = (suppressed=%d, log=%v), want (11, true)", suppressed, log)
+	}
+}
+
+func TestProxyErrorSinkKeysOnUpstreamAndClass(t *testing.T) {
+	sink := newProxyErrorSink()
+	now := time.Unix(1_700_000_000, 0)
+	if _, log := sink.record("a|connection_refused", now); !log {
+		t.Fatal("first failure of a new key must log")
+	}
+	// A different upstream, and a different class on the same upstream, are
+	// separate bursts: one dead route must not silence another's first line.
+	for _, key := range []string{"b|connection_refused", "a|timeout"} {
+		if suppressed, log := sink.record(key, now); !log || suppressed != 0 {
+			t.Fatalf("%s = (suppressed=%d, log=%v), want (0, true)", key, suppressed, log)
+		}
+	}
+}
+
+func TestProxyErrorClass(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"refused", fmt.Errorf("dial tcp 127.0.0.1:9080: %w", syscall.ECONNREFUSED), "connection_refused"},
+		{"timeout", timeoutError{}, "timeout"},
+		{"connect probe", errors.New("client sent unsupported CONNECT request"), "unsupported_connect"},
+		{"other", errors.New("http: server closed idle connection"), "error"},
+	} {
+		if got := proxyErrorClass(tt.err); got != tt.want {
+			t.Errorf("%s: class = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// timeoutError is a net.Error that reports a timeout without a real socket.
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
