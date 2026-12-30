@@ -884,8 +884,8 @@ func TestHandleSocks5ConnIPLiteralSNIOverride(t *testing.T) {
 
 			if tc.wantDial == "" {
 				// EOF proves DialSmart already finished, so dialed cannot still be written.
-				if _, err := client.Read(make([]byte, 1)); err == nil {
-					t.Fatal("expected connection close for blocked SNI")
+				if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("read after blocked SNI err = %v, want EOF", err)
 				}
 				if len(dialed) != 0 {
 					t.Fatalf("upstream dialed despite blocked SNI: %+v", <-dialed)
@@ -991,11 +991,13 @@ func TestSniffTLSServerNamePartialTimeoutReplayDoesNotReturnTimeoutError(t *test
 	}
 	resCh := make(chan sniffResult, 1)
 	go func() {
-		sni, replay := sniffTLSServerName(server, 100*time.Millisecond)
+		// Generous timeout so an unbuffered net.Pipe write is never starved by
+		// scheduling delay before the sniff goroutine reads from it.
+		sni, replay := sniffTLSServerName(server, time.Second)
 		resCh <- sniffResult{sni: sni, replay: replay}
 	}()
 
-	_ = client.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_ = client.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if _, err := client.Write(hello[:partial]); err != nil {
 		t.Fatalf("write partial client hello: %v", err)
 	}
@@ -1003,7 +1005,7 @@ func TestSniffTLSServerNamePartialTimeoutReplayDoesNotReturnTimeoutError(t *test
 	var res sniffResult
 	select {
 	case res = <-resCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("sniff did not time out on stalled partial ClientHello")
 	}
 	if res.sni != "" {
@@ -1016,7 +1018,7 @@ func TestSniffTLSServerNamePartialTimeoutReplayDoesNotReturnTimeoutError(t *test
 		restDone <- err
 	}()
 
-	_ = res.replay.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = res.replay.SetReadDeadline(time.Now().Add(3 * time.Second))
 	got := make([]byte, len(hello))
 	if _, err := io.ReadFull(res.replay, got); err != nil {
 		t.Fatalf("read full replay after partial timeout returned error: %v", err)
@@ -1026,7 +1028,7 @@ func TestSniffTLSServerNamePartialTimeoutReplayDoesNotReturnTimeoutError(t *test
 		if err != nil {
 			t.Fatalf("write remaining client hello: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("timed out writing remaining client hello")
 	}
 	if !bytes.Equal(got, hello) {
