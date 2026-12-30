@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	stderrors "errors"
 	"fmt"
@@ -32,6 +33,7 @@ const (
 	tlsRecordTypeHandshake   = 22
 	tlsHandshakeTypeHello    = 1
 	maxTLSPlaintextRecordLen = 64 * 1024
+	socks5SNISniffTimeout    = 3 * time.Second
 )
 
 func GenProxyDial(proxyType, proxyHost, proxyPassword, dns string, tlsOptions upstreamtls.Options, stats *admin.Stats) (router.ProxyDialFn, error) {
@@ -316,6 +318,45 @@ func handleHTTPSConn(conn net.Conn, r *router.Router, stats *admin.Stats) {
 	}
 }
 
+// replayConn serves bytes recorded before returning from a probe with a nil
+// error, then reads through to the underlying connection. It does not use
+// reread.Conn because reread returns its sticky error from the failed probe on
+// replay, which would abort a relay after a mid-ClientHello sniff timeout.
+type replayConn struct {
+	net.Conn
+	buf    []byte
+	offset int
+}
+
+func (c *replayConn) Read(b []byte) (int, error) {
+	if c.offset < len(c.buf) {
+		n := copy(b, c.buf[c.offset:])
+		c.offset += n
+		if c.offset == len(c.buf) {
+			c.buf = nil
+			c.offset = 0
+		}
+		return n, nil
+	}
+	return c.Conn.Read(b)
+}
+
+// sniffTLSServerName extracts a non-IP TLS SNI within timeout. It always returns
+// a replay connection holding every byte consumed during the probe, whether the
+// probe succeeded, saw non-TLS data, or timed out partway through a record.
+func sniffTLSServerName(conn net.Conn, timeout time.Duration) (string, net.Conn) {
+	var recorded bytes.Buffer
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	domain, err := peekTLSClientHelloServerName(io.TeeReader(conn, &recorded))
+	_ = conn.SetReadDeadline(time.Time{})
+
+	replay := &replayConn{Conn: conn, buf: recorded.Bytes()}
+	if err != nil || domain == "" || net.ParseIP(domain) != nil {
+		return "", replay
+	}
+	return domain, replay
+}
+
 func peekTLSClientHelloServerName(conn io.Reader) (string, error) {
 	clientHello, err := readTLSClientHello(conn)
 	if err != nil {
@@ -401,6 +442,44 @@ func handleSocks5Conn(conn net.Conn, r *router.Router, stats *admin.Stats) {
 		_ = rereadConn.SetDeadline(time.Time{})
 
 		host, port := addr.(*socks5.AddrHead).Addr()
+
+		// Literal-IP CONNECTs on 443 can carry a locally poisoned DNS answer that
+		// domain rules never match. Sniff SNI after RepSucceeded and dial the
+		// domain when proxy rules claim it, so the exit resolves that name instead
+		// of dialing the bad IP; other SNI (pinned IP, LAN, ECH public name) keep
+		// the client's original target.
+		if port == 443 && net.ParseIP(host) != nil {
+			if err := r.Refusal(host, port); err != nil {
+				recordDialFailure(stats, "socks5", host, err, "port", port)
+				if replyErr := server.WriteReply(rereadConn, routeSocks5ReplyCode(err)); replyErr != nil {
+					slog.Debug("write socks5 failure reply", "error", replyErr, "host", host, "port", port)
+				}
+				return
+			}
+			if err := server.WriteReply(rereadConn, socks5.RepSucceeded); err != nil {
+				slog.Debug("write socks5 success reply", "error", err, "host", host, "port", port)
+				return
+			}
+
+			sni, replay := sniffTLSServerName(conn, socks5SNISniffTimeout)
+			dialHost := host
+			if sni != "" && !r.DirectRule.Match(sni) && r.ProxyRule.Match(sni) {
+				dialHost = sni
+			}
+			stats.BindConn(conn, dialHost)
+
+			rc, err := r.DialSmart("tcp", dialHost, port)
+			if err != nil {
+				// RepSucceeded is already sent, so closing is the only signal.
+				recordDialFailure(stats, "socks5", dialHost, err, "port", port)
+				return
+			}
+			defer func() { _ = rc.Close() }()
+
+			_ = relay.Relay(replay, rc)
+			return
+		}
+
 		stats.BindConn(conn, host)
 		rc, err := r.DialSmart("tcp", host, port)
 		if err != nil {

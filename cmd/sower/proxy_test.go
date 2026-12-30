@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/sower-proxy/sower/internal/admin"
 	"github.com/sower-proxy/sower/pkg/upstreamtls"
 	"github.com/sower-proxy/sower/router"
+	"github.com/sower-proxy/sower/transport/socks5"
 )
 
 func TestGenProxyDialRejectsUnknownProxyType(t *testing.T) {
@@ -764,5 +766,270 @@ func assertSelfRefusalCounted(t *testing.T, stats *admin.Stats, protocol string)
 	}
 	if strings.Contains(body, "sower_proxy_errors_total") {
 		t.Fatalf("refusal was also counted as a proxy error:\n%s", body)
+	}
+}
+
+type socks5DialedTarget struct {
+	host string
+	port uint16
+}
+
+func socks5ConnectIP(t *testing.T, client net.Conn, ip string, port uint16, wantReply byte) {
+	t.Helper()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := client.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("write auth request: %v", err)
+	}
+	authResp := make([]byte, 2)
+	if _, err := io.ReadFull(client, authResp); err != nil {
+		t.Fatalf("read auth response: %v", err)
+	}
+	if authResp[0] != 0x05 || authResp[1] != 0x00 {
+		t.Fatalf("unexpected auth response: %v", authResp)
+	}
+
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		t.Fatalf("invalid test IP %q", ip)
+	}
+	var req []byte
+	if v4 := parsed.To4(); v4 != nil {
+		req = append([]byte{0x05, 0x01, 0x00, 0x01}, v4...)
+	} else {
+		req = append([]byte{0x05, 0x01, 0x00, 0x04}, parsed.To16()...)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := client.Write(req); err != nil {
+		t.Fatalf("write connect request: %v", err)
+	}
+
+	// WriteReply always answers with ATYP=IPv4 (10 bytes).
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(client, reply); err != nil {
+		t.Fatalf("read connect reply: %v", err)
+	}
+	if reply[1] != wantReply {
+		t.Fatalf("connect reply = %#x, want %#x", reply[1], wantReply)
+	}
+}
+
+func TestHandleSocks5ConnIPLiteralSNIOverride(t *testing.T) {
+	t.Parallel()
+
+	githubHello := generateTLSClientHelloRecord(t, "github.com")
+	for _, tc := range []struct {
+		name     string
+		ip       string
+		block    []string
+		direct   []string
+		proxy    []string
+		hello    []byte
+		wantDial string // empty = refused after sniff without any upstream dial
+	}{
+		{
+			name: "poisoned IPv4 replaced by proxy-rule SNI", ip: "185.199.111.133",
+			proxy: []string{"**.github.com"}, hello: githubHello, wantDial: "github.com",
+		},
+		{
+			name: "IPv6 literal replaced by proxy-rule SNI", ip: "2001:db8::133",
+			proxy: []string{"**.github.com"}, hello: githubHello, wantDial: "github.com",
+		},
+		{
+			name: "non-TLS payload falls back to original IP", ip: "203.0.113.7",
+			hello: []byte("HELLO"), wantDial: "203.0.113.7",
+		},
+		{
+			name: "SNI matching direct rule keeps original IP", ip: "203.0.113.7",
+			direct: []string{"github.com"}, proxy: []string{"**.github.com"}, hello: githubHello, wantDial: "203.0.113.7",
+		},
+		{
+			name: "SNI outside proxy rules keeps original IP", ip: "203.0.113.7",
+			proxy: []string{"**.example.com"}, hello: githubHello, wantDial: "203.0.113.7",
+		},
+		{
+			name: "blocked proxy SNI refused without dialing", ip: "203.0.113.7",
+			block: []string{"github.com"}, proxy: []string{"**.github.com"}, hello: githubHello, wantDial: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			defer func() { _ = client.Close() }()
+			upClient, upServer := net.Pipe()
+			defer func() { _ = upServer.Close() }()
+
+			dialed := make(chan socks5DialedTarget, 1)
+			r := &router.Router{
+				BlockRule:  router.NewRuleSet(tc.block...),
+				DirectRule: router.NewRuleSet(tc.direct...),
+				ProxyRule:  router.NewRuleSet(tc.proxy...),
+				ProxyDial: func(_, host string, port uint16) (net.Conn, error) {
+					dialed <- socks5DialedTarget{host: host, port: port}
+					return upClient, nil
+				},
+			}
+			stats := newTestStats(t)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				handleSocks5Conn(server, r, stats)
+			}()
+
+			socks5ConnectIP(t, client, tc.ip, 443, socks5.RepSucceeded)
+			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := client.Write(tc.hello); err != nil {
+				t.Fatalf("write payload: %v", err)
+			}
+
+			if tc.wantDial == "" {
+				// EOF proves DialSmart already finished, so dialed cannot still be written.
+				if _, err := client.Read(make([]byte, 1)); err == nil {
+					t.Fatal("expected connection close for blocked SNI")
+				}
+				if len(dialed) != 0 {
+					t.Fatalf("upstream dialed despite blocked SNI: %+v", <-dialed)
+				}
+				waitForHandler(t, &wg)
+				assertNoProxyServiceErrors(t, stats)
+				return
+			}
+
+			select {
+			case got := <-dialed:
+				if got.host != tc.wantDial || got.port != 443 {
+					t.Fatalf("proxy dial target = %s:%d, want %s:443", got.host, got.port, tc.wantDial)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("proxy dial not reached")
+			}
+
+			gotHello := make([]byte, len(tc.hello))
+			_ = upServer.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.ReadFull(upServer, gotHello); err != nil {
+				t.Fatalf("read replayed payload: %v", err)
+			}
+			if !bytes.Equal(gotHello, tc.hello) {
+				t.Fatalf("relayed payload = %q, want %q", gotHello, tc.hello)
+			}
+
+			_ = client.Close()
+			_ = upServer.Close()
+			waitForHandler(t, &wg)
+		})
+	}
+}
+
+func TestHandleSocks5ConnIPLiteralRefusesPolicyBeforeSuccessReply(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blocked IP gets connection-not-allowed", func(t *testing.T) {
+		server, client := net.Pipe()
+		defer func() { _ = client.Close() }()
+
+		r := newTestRouter()
+		r.BlockRule = router.NewRuleSet("185.199.111.133")
+		stats := newTestStats(t)
+		go handleSocks5Conn(server, r, stats)
+
+		socks5ConnectIP(t, client, "185.199.111.133", 443, 0x02)
+		assertNoProxyServiceErrors(t, stats)
+	})
+
+	t.Run("self listener IP gets connection-not-allowed", func(t *testing.T) {
+		server, client := net.Pipe()
+		defer func() { _ = client.Close() }()
+
+		r := newTestRouter()
+		r.SetSelfProxyAddrs("100.64.1.1:443")
+		stats := newTestStats(t)
+		go handleSocks5Conn(server, r, stats)
+
+		socks5ConnectIP(t, client, "100.64.1.1", 443, 0x02)
+		assertNoProxyServiceErrors(t, stats)
+		assertSelfRefusalCounted(t, stats, "socks5")
+	})
+}
+
+func TestSniffTLSServerNameSilentPeerClearsDeadline(t *testing.T) {
+	t.Parallel()
+
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	defer func() { _ = client.Close() }()
+
+	start := time.Now()
+	sni, replay := sniffTLSServerName(server, 50*time.Millisecond)
+	if sni != "" {
+		t.Fatalf("sniff on silent peer = %q, want empty", sni)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("sniff timeout took %v, want well under 1s", elapsed)
+	}
+
+	_ = replay.SetReadDeadline(time.Now().Add(time.Second))
+	go func() { _, _ = client.Write([]byte("ok")) }()
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(replay, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("read after sniff timeout failed: %q, %v", buf, err)
+	}
+}
+
+func TestSniffTLSServerNamePartialTimeoutReplayDoesNotReturnTimeoutError(t *testing.T) {
+	t.Parallel()
+
+	server, client := net.Pipe()
+	defer func() { _ = server.Close() }()
+	defer func() { _ = client.Close() }()
+
+	hello := generateTLSClientHelloRecord(t, "github.com")
+	partial := 3
+
+	type sniffResult struct {
+		sni    string
+		replay net.Conn
+	}
+	resCh := make(chan sniffResult, 1)
+	go func() {
+		sni, replay := sniffTLSServerName(server, 100*time.Millisecond)
+		resCh <- sniffResult{sni: sni, replay: replay}
+	}()
+
+	_ = client.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Write(hello[:partial]); err != nil {
+		t.Fatalf("write partial client hello: %v", err)
+	}
+
+	var res sniffResult
+	select {
+	case res = <-resCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sniff did not time out on stalled partial ClientHello")
+	}
+	if res.sni != "" {
+		t.Fatalf("sni = %q after partial timeout, want empty", res.sni)
+	}
+
+	restDone := make(chan error, 1)
+	go func() {
+		_, err := client.Write(hello[partial:])
+		restDone <- err
+	}()
+
+	_ = res.replay.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len(hello))
+	if _, err := io.ReadFull(res.replay, got); err != nil {
+		t.Fatalf("read full replay after partial timeout returned error: %v", err)
+	}
+	select {
+	case err := <-restDone:
+		if err != nil {
+			t.Fatalf("write remaining client hello: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out writing remaining client hello")
+	}
+	if !bytes.Equal(got, hello) {
+		t.Fatalf("replayed bytes differ from original ClientHello")
 	}
 }
