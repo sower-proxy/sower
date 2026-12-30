@@ -248,6 +248,22 @@ func (r *Router) DialSmart(network, domain string, port uint16) (net.Conn, error
 	}
 }
 
+// Refusal reports the block-rule or self-listener refusal for target without
+// dialing, for listeners that must acknowledge a protocol handshake before
+// replacing a literal IP with its sniffed SNI. Block-rule matches record their
+// block observations here because the caller returns without entering DialSmart.
+func (r *Router) Refusal(target string, port uint16) error {
+	if r.BlockRule.Match(target) {
+		r.observe(RouteBlock, target)
+		r.observeRuleHit(RouteBlock, target)
+		return ErrBlocked
+	}
+	if ip, self := r.selfTarget(target, port); self {
+		return selfProxyError(target, port, ip)
+	}
+	return nil
+}
+
 func (r *Router) DialProxyOnly(network, domain string, port uint16) (net.Conn, error) {
 	if r.ProxyDial == nil {
 		return nil, fmt.Errorf("proxy dialer unavailable")

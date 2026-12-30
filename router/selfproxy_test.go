@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -218,5 +219,41 @@ func TestDialProxyOnlyRefusesNameTheUpstreamPointsAtSelf(t *testing.T) {
 
 	if _, err := r.DialProxyOnly("tcp", "sower.example.com", 80); !errors.Is(err, ErrSelfProxyTarget) {
 		t.Fatalf("self-published name err = %v, want ErrSelfProxyTarget", err)
+	}
+}
+
+func TestRefusalChecksPolicyWithoutDialingAndCountsBlockOnce(t *testing.T) {
+	t.Parallel()
+
+	r := newSelfTargetRouter(t, []string{"100.64.1.1:443"}, nil)
+	r.BlockRule = NewRuleSet("blocked.example", "185.199.111.133")
+
+	var routeObs, ruleHitObs atomic.Int32
+	var lastRoute atomic.Value
+	r.SetRouteObserver(func(c RouteCategory, _ string) {
+		lastRoute.Store(c)
+		routeObs.Add(1)
+	})
+	r.SetRuleHitObserver(func(c RouteCategory, _ string) {
+		if c != RouteBlock {
+			t.Errorf("rule hit category = %s, want %s", c, RouteBlock)
+		}
+		ruleHitObs.Add(1)
+	})
+
+	if err := r.Refusal("blocked.example", 443); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("blocked domain err = %v, want ErrBlocked", err)
+	}
+	if err := r.Refusal("185.199.111.133", 443); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("blocked IP err = %v, want ErrBlocked", err)
+	}
+	if err := r.Refusal("100.64.1.1", 443); !errors.Is(err, ErrSelfProxyTarget) {
+		t.Fatalf("self IP err = %v, want ErrSelfProxyTarget", err)
+	}
+	if err := r.Refusal("185.199.111.134", 443); err != nil {
+		t.Fatalf("unlisted IP err = %v, want nil", err)
+	}
+	if routeObs.Load() != 2 || ruleHitObs.Load() != 2 || lastRoute.Load() != RouteBlock {
+		t.Fatalf("block observations route=%d ruleHit=%d last=%v, want 2 block each", routeObs.Load(), ruleHitObs.Load(), lastRoute.Load())
 	}
 }
